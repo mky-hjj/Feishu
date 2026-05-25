@@ -11,7 +11,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger(__name__)
 
 class SimpleWikiScanner:
-    """简单但高性能的飞书知识库扫描器（同步版本）"""
+    """飞书知识库扫描器 - 返回所有 docx 类型的文档"""
     
     def __init__(self, app_id: str, app_secret: str, db_path: str = "wiki_scan_cache.db"):
         self.app_id = app_id
@@ -24,7 +24,9 @@ class SimpleWikiScanner:
         self.stats = {
             "api_calls": 0,
             "nodes_scanned": 0,
-            "documents_found": 0
+            "total_nodes": 0,
+            "documents_found": 0,
+            "max_depth": 0
         }
         
         self._init_database()
@@ -42,6 +44,7 @@ class SimpleWikiScanner:
                 obj_type TEXT,
                 has_child INTEGER,
                 node_type TEXT,
+                depth INTEGER,
                 scan_time TIMESTAMP
             )
         """)
@@ -86,52 +89,73 @@ class SimpleWikiScanner:
     
     def scan_space(self, space_id: str, root_token: Optional[str] = None, use_cache: bool = True) -> List[Dict]:
         """
-        扫描知识空间
+        扫描知识空间 - 返回所有 docx 类型的文档
         
         :param space_id: 空间ID
-        :param root_token: 起始节点token（如果指定，只扫描该节点下的内容）
+        :param root_token: 起始节点token
         :param use_cache: 是否使用缓存
-        :return: 文档列表
+        :return: 文档列表（obj_type == "docx"）
         """
         logger.info(f"开始扫描知识空间 {space_id}")
+        
+        # 重置统计
+        self.stats = {
+            "api_calls": 0,
+            "nodes_scanned": 0,
+            "total_nodes": 0,
+            "documents_found": 0,
+            "max_depth": 0
+        }
         
         # 验证空间访问
         if not self._verify_space_access(space_id):
             logger.error(f"无法访问空间 {space_id}")
             return []
         
-        # 如果没有指定 root_token，扫描整个空间
+        # 执行扫描
         if not root_token:
-            logger.info("未指定根节点，将扫描整个知识库")
-            return self._scan_from_root(space_id, use_cache)
+            all_nodes = self._scan_from_root(space_id, use_cache)
         else:
-            logger.info(f"指定根节点: {root_token}，只扫描该节点下的内容")
-            return self._scan_from_node(space_id, root_token, use_cache)
+            all_nodes = self._scan_from_node(space_id, root_token, use_cache)
+        
+        # 筛选 docx 类型的文档
+        documents = [node for node in all_nodes if node.get("obj_type") == "docx"]
+        self.stats["documents_found"] = len(documents)
+        
+        logger.info(f"扫描完成！总节点: {len(all_nodes)}, 文档: {len(documents)}, 最大深度: {self.stats['max_depth']}")
+        
+        return documents
     
     def _scan_from_root(self, space_id: str, use_cache: bool) -> List[Dict]:
         """从根节点扫描整个知识库"""
-        all_documents = []
+        all_nodes = []
         scanned_nodes = set()
         pending_nodes = deque()
+        depth_map = {}
         
         if use_cache:
-            cached_docs, scanned_nodes, pending_nodes = self._load_progress(space_id, "ROOT")
-            all_documents.extend(cached_docs)
-            logger.info(f"从缓存恢复: 已扫描 {len(scanned_nodes)} 个节点，已找到 {len(all_documents)} 个文档")
+            cached_nodes, scanned_nodes, pending_nodes = self._load_progress(space_id, "ROOT")
+            all_nodes.extend(cached_nodes)
+            logger.info(f"从缓存恢复: 已扫描 {len(scanned_nodes)} 个节点，已找到 {len(all_nodes)} 个节点")
         
         if not pending_nodes:
             pending_nodes.append(None)
+            depth_map[None] = 0
         
         processed_count = 0
         
         while pending_nodes:
             current_parent = pending_nodes.popleft()
             parent_key = current_parent if current_parent else "ROOT"
+            current_depth = depth_map.get(current_parent, 0)
             
             if parent_key in scanned_nodes:
                 continue
             
-            logger.info(f"扫描节点: {parent_key}")
+            if current_depth > self.stats["max_depth"]:
+                self.stats["max_depth"] = current_depth
+            
+            logger.info(f"扫描节点: {parent_key} (深度: {current_depth})")
             
             page_token = None
             has_more = True
@@ -149,15 +173,23 @@ class SimpleWikiScanner:
                         continue
                     
                     node["parent_node_token"] = current_parent
+                    node["depth"] = current_depth + 1
+                    
+                    all_nodes.append(node)
+                    self.stats["total_nodes"] += 1
                     self._cache_node(node)
                     
-                    if node.get("obj_type") == "docx":
-                        all_documents.append(node)
-                        logger.info(f"找到文档: {node.get('title')} ({node_token})")
-                        self.stats["documents_found"] += 1
-                    
+                    # 只有明确有子节点的才继续扫描
                     if node.get("has_child") or node.get("node_type") == "origin":
+                        depth_map[node_token] = current_depth + 1
                         pending_nodes.append(node_token)
+                    
+                    # 记录日志
+                    obj_type = node.get("obj_type", "")
+                    if obj_type == "docx":
+                        logger.info(f"   📄 文档: {node.get('title')} (深度:{current_depth+1})")
+                    else:
+                        logger.debug(f"   📁 节点: {node.get('title')} (类型:{obj_type}, 深度:{current_depth+1})")
                 
                 scanned_nodes.add(parent_key)
                 processed_count += 1
@@ -165,41 +197,44 @@ class SimpleWikiScanner:
                 time.sleep(0.1)
             
             if processed_count % 50 == 0:
-                self._save_progress(space_id, "ROOT", scanned_nodes, pending_nodes, all_documents)
-                logger.info(f"进度: 已扫描 {processed_count} 个节点，找到 {len(all_documents)} 个文档")
+                self._save_progress(space_id, "ROOT", scanned_nodes, pending_nodes, all_nodes)
+                logger.info(f"进度: 已扫描 {processed_count} 个节点，最大深度 {self.stats['max_depth']}，总节点 {len(all_nodes)}")
         
-        logger.info(f"扫描完成！共找到 {len(all_documents)} 个文档")
         self.stats["nodes_scanned"] = processed_count
-        self._save_progress(space_id, "ROOT", scanned_nodes, pending_nodes, all_documents)
+        self._save_progress(space_id, "ROOT", scanned_nodes, pending_nodes, all_nodes)
         
-        return all_documents
+        return all_nodes
     
     def _scan_from_node(self, space_id: str, node_token: str, use_cache: bool) -> List[Dict]:
-        """从指定节点开始扫描（只扫描该节点下的内容）"""
-        all_documents = []
+        """从指定节点开始扫描"""
+        all_nodes = []
         scanned_nodes = set()
         pending_nodes = deque()
+        depth_map = {}
         
-        # 检查缓存
         cache_key = f"NODE_{node_token}"
         if use_cache:
-            cached_docs, scanned_nodes, pending_nodes = self._load_progress(space_id, cache_key)
-            all_documents.extend(cached_docs)
-            logger.info(f"从缓存恢复: 已扫描 {len(scanned_nodes)} 个节点，已找到 {len(all_documents)} 个文档")
+            cached_nodes, scanned_nodes, pending_nodes = self._load_progress(space_id, cache_key)
+            all_nodes.extend(cached_nodes)
+            logger.info(f"从缓存恢复: 已扫描 {len(scanned_nodes)} 个节点，已找到 {len(all_nodes)} 个节点")
         
         if not pending_nodes:
-            # 直接从指定节点开始
             pending_nodes.append(node_token)
+            depth_map[node_token] = 0
         
         processed_count = 0
         
         while pending_nodes:
             current_parent = pending_nodes.popleft()
+            current_depth = depth_map.get(current_parent, 0)
             
             if current_parent in scanned_nodes:
                 continue
             
-            logger.info(f"扫描节点: {current_parent}")
+            if current_depth > self.stats["max_depth"]:
+                self.stats["max_depth"] = current_depth
+            
+            logger.info(f"扫描节点: {current_parent} (深度: {current_depth})")
             
             page_token = None
             has_more = True
@@ -217,15 +252,21 @@ class SimpleWikiScanner:
                         continue
                     
                     node["parent_node_token"] = current_parent
+                    node["depth"] = current_depth + 1
+                    
+                    all_nodes.append(node)
+                    self.stats["total_nodes"] += 1
                     self._cache_node(node)
                     
-                    if node.get("obj_type") == "docx":
-                        all_documents.append(node)
-                        logger.info(f"找到文档: {node.get('title')} ({node_token_child})")
-                        self.stats["documents_found"] += 1
-                    
                     if node.get("has_child") or node.get("node_type") == "origin":
+                        depth_map[node_token_child] = current_depth + 1
                         pending_nodes.append(node_token_child)
+                    
+                    obj_type = node.get("obj_type", "")
+                    if obj_type == "docx":
+                        logger.info(f"   📄 文档: {node.get('title')} (深度:{current_depth+1})")
+                    else:
+                        logger.debug(f"   📁 节点: {node.get('title')} (类型:{obj_type}, 深度:{current_depth+1})")
                 
                 scanned_nodes.add(current_parent)
                 processed_count += 1
@@ -233,14 +274,13 @@ class SimpleWikiScanner:
                 time.sleep(0.1)
             
             if processed_count % 50 == 0:
-                self._save_progress(space_id, cache_key, scanned_nodes, pending_nodes, all_documents)
-                logger.info(f"进度: 已扫描 {processed_count} 个节点，找到 {len(all_documents)} 个文档")
+                self._save_progress(space_id, cache_key, scanned_nodes, pending_nodes, all_nodes)
+                logger.info(f"进度: 已扫描 {processed_count} 个节点，最大深度 {self.stats['max_depth']}，总节点 {len(all_nodes)}")
         
-        logger.info(f"扫描完成！共找到 {len(all_documents)} 个文档")
         self.stats["nodes_scanned"] = processed_count
-        self._save_progress(space_id, cache_key, scanned_nodes, pending_nodes, all_documents)
+        self._save_progress(space_id, cache_key, scanned_nodes, pending_nodes, all_nodes)
         
-        return all_documents
+        return all_nodes
     
     def _verify_space_access(self, space_id: str) -> bool:
         """验证是否能访问空间"""
@@ -276,8 +316,6 @@ class SimpleWikiScanner:
             params["page_token"] = page_token
         
         headers = {"Authorization": f"Bearer {token}"}
-        
-        logger.debug(f"请求节点: parent={parent_token}, page={page_token}")
         
         for retry in range(3):
             try:
@@ -330,8 +368,8 @@ class SimpleWikiScanner:
         
         cursor.execute("""
             INSERT OR REPLACE INTO node_cache 
-            (node_token, parent_token, title, obj_type, has_child, node_type, scan_time)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (node_token, parent_token, title, obj_type, has_child, node_type, depth, scan_time)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             node.get("node_token"),
             node.get("parent_node_token"),
@@ -339,13 +377,14 @@ class SimpleWikiScanner:
             node.get("obj_type", ""),
             1 if node.get("has_child") else 0,
             node.get("node_type", ""),
+            node.get("depth", 0),
             datetime.now()
         ))
         
         conn.commit()
         conn.close()
     
-    def _save_progress(self, space_id: str, scan_root: str, scanned_nodes: Set, pending_nodes: deque, documents: List):
+    def _save_progress(self, space_id: str, scan_root: str, scanned_nodes: Set, pending_nodes: deque, nodes: List):
         """保存进度"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
@@ -365,8 +404,8 @@ class SimpleWikiScanner:
         conn.commit()
         conn.close()
         
-        with open(f"scanned_documents_{scan_root}.json", "w", encoding="utf-8") as f:
-            json.dump(documents, f, ensure_ascii=False, indent=2)
+        with open(f"scanned_nodes_{scan_root}.json", "w", encoding="utf-8") as f:
+            json.dump(nodes, f, ensure_ascii=False, indent=2)
     
     def _load_progress(self, space_id: str, scan_root: str) -> tuple:
         """加载进度"""
@@ -388,10 +427,14 @@ class SimpleWikiScanner:
             pending_nodes = deque([None if x is None else x for x in pending_list])
             
             try:
-                with open(f"scanned_documents_{scan_root}.json", "r", encoding="utf-8") as f:
-                    documents = json.load(f)
-                return documents, scanned_nodes, pending_nodes
+                with open(f"scanned_nodes_{scan_root}.json", "r", encoding="utf-8") as f:
+                    nodes = json.load(f)
+                return nodes, scanned_nodes, pending_nodes
             except:
                 return [], scanned_nodes, pending_nodes
         
         return [], set(), deque()
+    
+    def get_statistics(self) -> Dict:
+        """获取统计信息"""
+        return self.stats
